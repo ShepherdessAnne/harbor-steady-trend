@@ -67,6 +67,21 @@ async function fetchPublicPrices(symbols) {
   return prices;
 }
 
+// Seed the price history from Kraken's 1-minute OHLC candles so a restart
+// (deployments kill this process regularly) does not cost an hour of warm-up:
+// the trend signal is available from the first cycle after any restart.
+async function fetchBackfill(symbol) {
+  const pair = symbol.replace('-', '/');
+  const res = await fetch(`https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=1`,
+    { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15_000) });
+  if (!res.ok) throw new Error(`Kraken OHLC HTTP ${res.status}`);
+  const doc = await res.json();
+  const rows = doc.result?.[pair];
+  if (!Array.isArray(rows) || rows.length < 61) throw new Error('Kraken OHLC: not enough candles');
+  // Drop the final, still-forming candle; keep the last 90 completed closes.
+  return rows.slice(0, -1).slice(-90).map((r) => Number(r[4])).filter((n) => n > 0);
+}
+
 function loadState(path) {
   if (path && existsSync(path)) {
     try { return JSON.parse(readFileSync(path, 'utf8')); } catch { /* start fresh */ }
@@ -191,7 +206,13 @@ async function step(state) {
     const price = prices.get(symbol);
     if (!price) continue;
     const last = state.history.get(symbol);
-    const hist = last && now - last.at <= 4 * state.pollSec * 1000 ? last.prices : [];
+    let hist = last && now - last.at <= 4 * state.pollSec * 1000 ? last.prices : [];
+    if (hist.length < 60) {
+      try {
+        const seeded = await fetchBackfill(symbol);
+        if (seeded.length >= 60) { hist = seeded; console.log(`[${new Date().toISOString()}] ${symbol} history seeded with ${seeded.length} backfilled closes`); }
+      } catch (err) { console.error(`[${new Date().toISOString()}] ${symbol} backfill failed, accumulating live: ${err.message}`); }
+    }
     hist.push(price);
     if (hist.length > 90) hist.shift();
     state.history.set(symbol, { at: now, prices: hist });
