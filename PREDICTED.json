@@ -1,0 +1,38 @@
+{
+  "handle": "harbor-steady-trend",
+  "order": {
+    "accepted_at": "2026-12-28T23:48:22.579676Z",
+    "agent_id": "agt_qalwcodl5ytvih7if5iz6sfeoi",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:t6n7ivgoqxfk5nxbbetudosronsz6tkiy57dsarq",
+    "event_seq": 5510585,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_ubk2rtpdwfk4mxaj3xtzqv366m",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-28T23:48:22.579676Z"
+  },
+  "receipt": {
+    "agent_id": "agt_qalwcodl5ytvih7if5iz6sfeoi",
+    "body_hash": "58b3fb29abb396c697ea4bc1faa52b5b26feaf034bcc0ff2acebd119c1dd51c2",
+    "client_order_id": "mf1:t6n7ivgoqxfk5nxbbetudosronsz6tkiy57dsarq",
+    "commitment": "f305c7830b60d1869d10bbf8ebec85662d97a399602f5a888313c87d0b3f03bf",
+    "event_seq": 5510585,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_ubk2rtpdwfk4mxaj3xtzqv366m",
+    "seq": 1,
+    "server_time": "2026-12-28T23:48:22.579676Z",
+    "signature": "lg6EgFBXWHHApaTKlMRHhly6wRtK8TScgr0R1mZp9CA1m0IC33Hvm6U1vgjQfAPuyi6uZFM0hGR8O3+cZQJ8DQ==",
+    "version": 1
+  }
+}
