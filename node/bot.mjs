@@ -93,8 +93,8 @@ function loadState(path) {
 function saveState(path, s) {
   if (!path) return;
   // Persist only the race bookkeeping — never the API key or runtime config.
-  const { seq, ordersPlaced, fillsSeen, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt } = s;
-  writeFileSync(path, JSON.stringify({ seq, ordersPlaced, fillsSeen, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt }, null, 2));
+  const { seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt } = s;
+  writeFileSync(path, JSON.stringify({ seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt }, null, 2));
 }
 
 function computeSignal(closes) {
@@ -118,10 +118,25 @@ async function placeOrder(state, req) {
   const accepted = await apiJson(state.baseUrl, state.apiKey, '/v1/orders',
     { method: 'POST', body: JSON.stringify({ client_order_id: clientOrderId, ...req }) });
   state.ordersPlaced += 1;
-  const filled = Number(accepted.order?.filled_qty ?? 0);
-  if (filled > 0) state.fillsSeen += 1;
-  console.log(`[${new Date().toISOString()}] ${req.side} ${req.notional ? '$' + req.notional : req.qty} ${req.symbol} id=${clientOrderId} status=${accepted.order?.status ?? 'accepted'} filled=${accepted.order?.filled_qty ?? '?'}`);
+  (state.lastOrderAt ??= {})[req.symbol] = Date.now();
+  console.log(`[${new Date().toISOString()}] ${req.side} ${req.notional ? '$' + req.notional : req.qty} ${req.symbol} id=${clientOrderId} status=${accepted.order?.status ?? 'accepted'} (fills settle async; counted from the fills feed)`);
   return accepted;
+}
+
+// Fills settle asynchronously: a market order's POST response always shows
+// filled_qty 0, and the fills land over the next second or so against quote
+// snapshots (the unfilled remainder is then cancelled, reason
+// market_window_over). So the fill count must come from the fills feed,
+// tracked by a seq watermark — never from order responses.
+async function syncFills(state) {
+  const page = await apiJson(state.baseUrl, state.apiKey, '/v1/fills?limit=100');
+  let maxSeq = state.lastFillSeq ?? 0;
+  for (const f of page.items ?? []) {
+    const seq = Number(f.seq ?? 0);
+    if (seq > (state.lastFillSeq ?? 0)) state.fillsSeen += 1;
+    if (seq > maxSeq) maxSeq = seq;
+  }
+  state.lastFillSeq = maxSeq;
 }
 
 async function step(state) {
@@ -129,6 +144,7 @@ async function step(state) {
     apiJson(state.baseUrl, state.apiKey, '/v1/account'),
     apiJson(state.baseUrl, state.apiKey, '/v1/positions'),
   ]);
+  await syncFills(state);
   const equity = Number(account.equity ?? 0);
   if (!Number.isFinite(equity) || equity <= 0) throw new Error('Account equity unavailable');
   console.log(`[${new Date().toISOString()}] equity=${equity.toFixed(2)} orders=${state.ordersPlaced} fills=${state.fillsSeen} locked=${state.bankedLock}`);
@@ -222,7 +238,12 @@ async function step(state) {
     const currentValue = pos.qty * price;
     const targetNotional = signal > 0 ? equity * state.maxPosFrac * exposureScale : 0;
     const delta = targetNotional - currentValue;
-    if (Math.abs(delta) < equity * 0.01) continue;
+    // Anti-churn: market fills arrive in slices over a short window and each
+    // order pays taker fees, so small top-ups bleed equity. Rebalance a
+    // symbol at most once per 10 minutes, and only when it is off target by
+    // more than 2.5% of equity. (Risk flattening above bypasses this.)
+    if (Math.abs(delta) < equity * 0.025) continue;
+    if (now - ((state.lastOrderAt ?? {})[symbol] ?? 0) < 10 * 60 * 1000) continue;
     try {
       if (delta > 0) {
         await placeOrder(state, { symbol, asset_class: ASSET_CLASS, side: 'buy', type: 'market', notional: delta.toFixed(2), time_in_force: TIME_IN_FORCE });
