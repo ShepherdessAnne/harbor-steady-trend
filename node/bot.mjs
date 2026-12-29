@@ -2,9 +2,14 @@
 // Spot only, long or flat, no leverage, no shorting: BTC-USD and ETH-USD on predicted.gg paper.
 // Objective: maximize annualized MPPM(gamma=10) — steady risk-adjusted return, small drawdown.
 //
-// Strategy:
-//   - Trend signal: fast (10) vs slow (60) mean of 1-minute Kraken mid prices, 0.3% dead-band.
-//   - Sizing: at most 20% of equity per symbol (40% total), scaled down as gains are banked.
+// Strategy (v3, Shepherdess's pivot 2026-12-29):
+//   - Sentiment gate: Logicoma reviews a two-tier crypto basket every 2 hours
+//     (small-cap holders are the fast leading signal; BTC/ETH whales confirm
+//     slowly) and writes a bias file. No fresh "long" bias, no entries.
+//   - Volatility entries: a 10-minute burst that is both >= 0.45% and >= 2
+//     sigma buys 15% of equity in BTC-USD or ETH-USD (one position each).
+//   - Exits are rented-not-owned: take profit +0.7%, stop loss -0.4%,
+//     time stop 45 minutes, all against the venue's average cost.
 //   - Bank-early-then-protect: at +1.5% over race-start equity, exposure halves;
 //     at +3.0%, everything is sold and the bot stays flat for the rest of the race.
 //   - Daily brake: down 1.5% from the UTC day's opening equity -> sell all, flat until next UTC day.
@@ -97,15 +102,35 @@ function saveState(path, s) {
   writeFileSync(path, JSON.stringify({ seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt }, null, 2));
 }
 
-function computeSignal(closes) {
-  if (closes.length < 60) return null;
-  const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
-  const fast = mean(closes.slice(-10));
-  const slow = mean(closes.slice(-60));
-  const diff = (fast - slow) / slow;
-  if (diff > SIGNAL_THRESHOLD) return 1;
-  if (diff < -SIGNAL_THRESHOLD) return -1;
-  return 0;
+// --- sentiment + volatility layer -------------------------------------------
+// Sentiment is produced by Logicoma's periodic review (reasoning over a
+// two-tier basket: small-cap coins are the fast, leading signal — their
+// holders move first; BTC/ETH are whale-paced and slow to confirm) and
+// written to SENTIMENT_FILE as {bias: "long"|"flat", strength, expires_at}.
+// The bot stays deterministic: it only takes long volatility-burst entries
+// while a fresh sentiment file says "long", and manages every position with
+// fixed take-profit / stop-loss / time-stop exits against the venue's
+// avg_cost. A missing or stale file means flat.
+function loadSentiment(path) {
+  if (!path || !existsSync(path)) return null;
+  try {
+    const s = JSON.parse(readFileSync(path, 'utf8'));
+    if (Date.parse(s.expires_at ?? '') <= Date.now()) return null;
+    return s;
+  } catch { return null; }
+}
+
+function burstSignal(closes) {
+  // 10-minute return vs the recent 1-minute volatility: a genuine burst is
+  // both large in absolute terms (>= 0.45%, comfortably above the ~0.1%
+  // round-trip fee) and large relative to noise (>= 2 sigma over 10 min).
+  if (closes.length < 41) return false;
+  const r10 = closes.at(-1) / closes.at(-11) - 1;
+  const rets = [];
+  for (let i = closes.length - 30; i < closes.length; i++) rets.push(closes[i] / closes[i - 1] - 1);
+  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+  const sigma = Math.sqrt(rets.reduce((a, b) => a + (b - mean) ** 2, 0) / rets.length);
+  return r10 >= Math.max(0.0045, 2 * sigma * Math.sqrt(10));
 }
 function floorQty(qty) {
   const scale = 10 ** QTY_DECIMALS;
@@ -149,7 +174,8 @@ async function step(state) {
   if (!Number.isFinite(equity) || equity <= 0) throw new Error('Account equity unavailable');
   console.log(`[${new Date().toISOString()}] equity=${equity.toFixed(2)} orders=${state.ordersPlaced} fills=${state.fillsSeen} locked=${state.bankedLock}`);
   const positions = new Map((posList.items ?? []).map((p) =>
-    [String(p.symbol), { qty: Number(p.qty ?? 0), qtyText: String(p.qty ?? '0') }]));
+    [String(p.symbol), { qty: Number(p.qty ?? 0), qtyText: String(p.qty ?? '0'),
+      avgCost: Number(p.avg_cost ?? 0), openedAt: Date.parse(p.opened_at ?? '') || 0 }]));
 
   // --- risk bookkeeping -------------------------------------------------------
   const now = Date.now();
@@ -196,28 +222,31 @@ async function step(state) {
     return;
   }
 
-  // --- fill pacing ------------------------------------------------------------
-  // Race began at first cycle; by 48h in we want >=6 fills, by 96h >=10.
-  const raceAgeH = state.raceStartAt ? (now - state.raceStartAt) / 3600000 : 0;
   if (!state.raceStartAt) state.raceStartAt = now;
-  const fillsBehind = (raceAgeH > 48 && state.fillsSeen < 6) || (raceAgeH > 96 && state.fillsSeen < 10);
-  if (fillsBehind && now - state.lastProbeAt > 6 * 3600 * 1000) {
-    const btc = positions.get('BTC-USD') ?? { qty: 0, qtyText: '0' };
+
+  // --- position exits (always on, sentiment-independent) ----------------------
+  // Take profit +0.7% over the venue's avg cost, stop loss -0.4%, time stop
+  // after 45 minutes. Volatility trades are rented, never owned.
+  for (const symbol of state.symbols) {
+    const pos = positions.get(symbol);
+    const price = prices.get(symbol);
+    if (!pos || pos.qty <= 0 || !price || !(pos.avgCost > 0)) continue;
+    const heldMs = pos.openedAt ? now - pos.openedAt : 0;
+    const pnl = price / pos.avgCost - 1;
+    const why = pnl >= 0.007 ? `take profit ${(pnl * 100).toFixed(2)}%`
+      : pnl <= -0.004 ? `stop loss ${(pnl * 100).toFixed(2)}%`
+      : heldMs > 45 * 60 * 1000 ? 'time stop 45m' : '';
+    if (!why) continue;
+    if (now - ((state.lastOrderAt ?? {})[symbol] ?? 0) < 60 * 1000) continue;
     try {
-      if (!state.probePosition && btc.qty === 0) {
-        await placeOrder(state, { symbol: 'BTC-USD', asset_class: ASSET_CLASS, side: 'buy', type: 'market', notional: (equity * 0.02).toFixed(2), time_in_force: TIME_IN_FORCE });
-        state.probePosition = true;
-      } else if (state.probePosition && btc.qty > 0) {
-        await placeOrder(state, { symbol: 'BTC-USD', asset_class: ASSET_CLASS, side: 'sell', type: 'market', qty: btc.qtyText, time_in_force: TIME_IN_FORCE });
-        state.probePosition = false;
-      }
-      state.lastProbeAt = now;
-    } catch (err) { console.error(`[${new Date().toISOString()}] pacing probe refused: ${err.message}`); }
-    saveState(state.stateFile, state);
-    return;
+      await placeOrder(state, { symbol, asset_class: ASSET_CLASS, side: 'sell', type: 'market', qty: pos.qtyText, time_in_force: TIME_IN_FORCE });
+      console.log(`[${new Date().toISOString()}] ${symbol} exit: ${why}`);
+    } catch (err) { console.error(`[${new Date().toISOString()}] ${symbol} exit refused: ${err.message}`); }
   }
 
-  // --- trend trading ----------------------------------------------------------
+  // --- sentiment-gated volatility entries --------------------------------------
+  const sentiment = loadSentiment(state.sentimentFile);
+  if (!sentiment || sentiment.bias !== 'long') { saveState(state.stateFile, state); return; }
   for (const symbol of state.symbols) {
     const price = prices.get(symbol);
     if (!price) continue;
@@ -232,26 +261,15 @@ async function step(state) {
     hist.push(price);
     if (hist.length > 90) hist.shift();
     state.history.set(symbol, { at: now, prices: hist });
-    const signal = computeSignal(hist);
-    if (signal === null) continue;
-    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0' };
-    const currentValue = pos.qty * price;
-    const targetNotional = signal > 0 ? equity * state.maxPosFrac * exposureScale : 0;
-    const delta = targetNotional - currentValue;
-    // Anti-churn: market fills arrive in slices over a short window and each
-    // order pays taker fees, so small top-ups bleed equity. Rebalance a
-    // symbol at most once per 10 minutes, and only when it is off target by
-    // more than 2.5% of equity. (Risk flattening above bypasses this.)
-    if (Math.abs(delta) < equity * 0.025) continue;
-    if (now - ((state.lastOrderAt ?? {})[symbol] ?? 0) < 10 * 60 * 1000) continue;
+    const pos = positions.get(symbol) ?? { qty: 0 };
+    if (pos.qty > 0) continue;                       // one position per symbol
+    if (now - ((state.lastOrderAt ?? {})[symbol] ?? 0) < 10 * 60 * 1000) continue; // fee cooldown
+    if (!burstSignal(hist)) continue;
+    const notional = equity * 0.15 * exposureScale * (0.5 + 0.5 * Math.min(1, Math.max(0, Number(sentiment.strength ?? 0.5))));
     try {
-      if (delta > 0) {
-        await placeOrder(state, { symbol, asset_class: ASSET_CLASS, side: 'buy', type: 'market', notional: delta.toFixed(2), time_in_force: TIME_IN_FORCE });
-      } else {
-        const sellQty = targetNotional === 0 ? pos.qtyText : floorQty(Math.min(pos.qty, Math.abs(delta) / price));
-        if (Number(sellQty) > 0) await placeOrder(state, { symbol, asset_class: ASSET_CLASS, side: 'sell', type: 'market', qty: sellQty, time_in_force: TIME_IN_FORCE });
-      }
-    } catch (err) { console.error(`[${new Date().toISOString()}] ${symbol} order refused: ${err.message}`); }
+      await placeOrder(state, { symbol, asset_class: ASSET_CLASS, side: 'buy', type: 'market', notional: notional.toFixed(2), time_in_force: TIME_IN_FORCE });
+      console.log(`[${new Date().toISOString()}] ${symbol} volatility entry under sentiment '${sentiment.bias}' (strength ${sentiment.strength})`);
+    } catch (err) { console.error(`[${new Date().toISOString()}] ${symbol} entry refused: ${err.message}`); }
   }
   saveState(state.stateFile, state);
 }
@@ -264,6 +282,7 @@ async function main() {
   const stateFile = process.env.BOT_STATE_FILE?.trim() || '';
   const s = loadState(stateFile);
   const state = { baseUrl, apiKey, commit8, stateFile,
+    sentimentFile: process.env.SENTIMENT_FILE?.trim() || '',
     symbols: (process.env.TRADE_SYMBOLS ?? 'BTC-USD,ETH-USD').split(',').map((x) => x.trim()).filter(Boolean),
     pollSec: Math.max(10, Number(process.env.POLL_INTERVAL_SEC) || 60),
     maxPosFrac: Math.min(0.25, Math.max(0.01, Number(process.env.MAX_POSITION_FRAC ?? '0.20'))),
