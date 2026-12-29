@@ -83,8 +83,9 @@ async function fetchBackfill(symbol) {
   const doc = await res.json();
   const rows = doc.result?.[pair];
   if (!Array.isArray(rows) || rows.length < 61) throw new Error('Kraken OHLC: not enough candles');
-  // Drop the final, still-forming candle; keep the last 90 completed closes.
-  return rows.slice(0, -1).slice(-90).map((r) => Number(r[4])).filter((n) => n > 0);
+  // Drop the final, still-forming candle; keep the last 300 completed closes
+  // (the capitulation check looks 4 hours back; the burst trigger uses the tail).
+  return rows.slice(0, -1).slice(-300).map((r) => Number(r[4])).filter((n) => n > 0);
 }
 
 function loadState(path) {
@@ -98,8 +99,8 @@ function loadState(path) {
 function saveState(path, s) {
   if (!path) return;
   // Persist only the race bookkeeping — never the API key or runtime config.
-  const { seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt } = s;
-  writeFileSync(path, JSON.stringify({ seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt }, null, 2));
+  const { seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, entries, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt } = s;
+  writeFileSync(path, JSON.stringify({ seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, entries, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt }, null, 2));
 }
 
 // --- sentiment + volatility layer -------------------------------------------
@@ -213,6 +214,7 @@ async function step(state) {
       }
     }
     state.probePosition = false;
+    state.entries = {};
   };
 
   if (flat) {
@@ -233,20 +235,34 @@ async function step(state) {
     if (!pos || pos.qty <= 0 || !price || !(pos.avgCost > 0)) continue;
     const heldMs = pos.openedAt ? now - pos.openedAt : 0;
     const pnl = price / pos.avgCost - 1;
-    const why = pnl >= 0.007 ? `take profit ${(pnl * 100).toFixed(2)}%`
-      : pnl <= -0.004 ? `stop loss ${(pnl * 100).toFixed(2)}%`
-      : heldMs > 45 * 60 * 1000 ? 'time stop 45m' : '';
+    // Bounce entries (capitulation class) run tighter than burst entries.
+    const kind = (state.entries ?? {})[symbol] === 'bounce' ? 'bounce' : 'burst';
+    const tp = kind === 'bounce' ? 0.005 : 0.007;
+    const sl = kind === 'bounce' ? -0.003 : -0.004;
+    const maxHold = (kind === 'bounce' ? 30 : 45) * 60 * 1000;
+    const why = pnl >= tp ? `take profit ${(pnl * 100).toFixed(2)}%`
+      : pnl <= sl ? `stop loss ${(pnl * 100).toFixed(2)}%`
+      : heldMs > maxHold ? `time stop ${kind}` : '';
     if (!why) continue;
     if (now - ((state.lastOrderAt ?? {})[symbol] ?? 0) < 60 * 1000) continue;
     try {
       await placeOrder(state, { symbol, asset_class: ASSET_CLASS, side: 'sell', type: 'market', qty: pos.qtyText, time_in_force: TIME_IN_FORCE });
-      console.log(`[${new Date().toISOString()}] ${symbol} exit: ${why}`);
+      if (state.entries) delete state.entries[symbol];
+      console.log(`[${new Date().toISOString()}] ${symbol} exit (${kind}): ${why}`);
     } catch (err) { console.error(`[${new Date().toISOString()}] ${symbol} exit refused: ${err.message}`); }
   }
 
-  // --- sentiment-gated volatility entries --------------------------------------
+  // --- entries: sentiment-gated bursts, plus a bounded capitulation class -----
+  // Two ways in, both deterministic:
+  //  - burst: sentiment file says "long" and a volatility burst fires (15%).
+  //  - bounce: sentiment is flat, but the symbol itself is down >= 3.5% over
+  //    4h (capitulation territory) AND a burst fires — buyers stepping in
+  //    after exhaustion. Half size (7.5%), tighter exits. This class exists
+  //    because a week of risk-off would otherwise strand the entry below the
+  //    payout line with no attack at all; its risk per trade is ~0.02% of
+  //    equity, and the brakes still override it.
   const sentiment = loadSentiment(state.sentimentFile);
-  if (!sentiment || sentiment.bias !== 'long') { saveState(state.stateFile, state); return; }
+  const sentimentLong = !!sentiment && sentiment.bias === 'long';
   for (const symbol of state.symbols) {
     const price = prices.get(symbol);
     if (!price) continue;
@@ -259,16 +275,21 @@ async function step(state) {
       } catch (err) { console.error(`[${new Date().toISOString()}] ${symbol} backfill failed, accumulating live: ${err.message}`); }
     }
     hist.push(price);
-    if (hist.length > 90) hist.shift();
+    if (hist.length > 300) hist.shift();
     state.history.set(symbol, { at: now, prices: hist });
     const pos = positions.get(symbol) ?? { qty: 0 };
     if (pos.qty > 0) continue;                       // one position per symbol
     if (now - ((state.lastOrderAt ?? {})[symbol] ?? 0) < 10 * 60 * 1000) continue; // fee cooldown
     if (!burstSignal(hist)) continue;
-    const notional = equity * 0.15 * exposureScale * (0.5 + 0.5 * Math.min(1, Math.max(0, Number(sentiment.strength ?? 0.5))));
+    let kind = null; let frac = 0;
+    if (sentimentLong) { kind = 'burst'; frac = 0.15 * (0.5 + 0.5 * Math.min(1, Math.max(0, Number(sentiment.strength ?? 0.5)))); }
+    else if (hist.length >= 241 && price / hist.at(-241) - 1 <= -0.035) { kind = 'bounce'; frac = 0.075; }
+    if (!kind) continue;
+    const notional = equity * frac * exposureScale;
     try {
       await placeOrder(state, { symbol, asset_class: ASSET_CLASS, side: 'buy', type: 'market', notional: notional.toFixed(2), time_in_force: TIME_IN_FORCE });
-      console.log(`[${new Date().toISOString()}] ${symbol} volatility entry under sentiment '${sentiment.bias}' (strength ${sentiment.strength})`);
+      (state.entries ??= {})[symbol] = kind;
+      console.log(`[${new Date().toISOString()}] ${symbol} ${kind} entry (sentiment ${sentimentLong ? `'long' strength ${sentiment.strength}` : 'flat, capitulation class'})`);
     } catch (err) { console.error(`[${new Date().toISOString()}] ${symbol} entry refused: ${err.message}`); }
   }
   saveState(state.stateFile, state);
