@@ -75,7 +75,12 @@ function loadState(path) {
     raceStartEquity: null, peakEquity: null, dayKey: null, dayOpenEquity: null,
     flatUntil: 0, bankedLock: false, probePosition: false, lastProbeAt: 0 };
 }
-function saveState(path, s) { if (path) writeFileSync(path, JSON.stringify(s, null, 2)); }
+function saveState(path, s) {
+  if (!path) return;
+  // Persist only the race bookkeeping — never the API key or runtime config.
+  const { seq, ordersPlaced, fillsSeen, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt } = s;
+  writeFileSync(path, JSON.stringify({ seq, ordersPlaced, fillsSeen, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt }, null, 2));
+}
 
 function computeSignal(closes) {
   if (closes.length < 60) return null;
