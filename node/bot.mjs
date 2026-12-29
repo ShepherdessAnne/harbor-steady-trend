@@ -235,11 +235,11 @@ async function step(state) {
     if (!pos || pos.qty <= 0 || !price || !(pos.avgCost > 0)) continue;
     const heldMs = pos.openedAt ? now - pos.openedAt : 0;
     const pnl = price / pos.avgCost - 1;
-    // Bounce entries (capitulation class) run tighter than burst entries.
-    const kind = (state.entries ?? {})[symbol] === 'bounce' ? 'bounce' : 'burst';
-    const tp = kind === 'bounce' ? 0.005 : 0.007;
-    const sl = kind === 'bounce' ? -0.003 : -0.004;
-    const maxHold = (kind === 'bounce' ? 30 : 45) * 60 * 1000;
+    // Exit parameters per entry class: bounce tightest, drift longest leash.
+    const kind = ['bounce', 'drift'].includes((state.entries ?? {})[symbol]) ? state.entries[symbol] : 'burst';
+    const tp = kind === 'bounce' ? 0.005 : kind === 'drift' ? 0.006 : 0.007;
+    const sl = kind === 'bounce' ? -0.003 : kind === 'drift' ? -0.0035 : -0.004;
+    const maxHold = (kind === 'bounce' ? 30 : kind === 'drift' ? 60 : 45) * 60 * 1000;
     const why = pnl >= tp ? `take profit ${(pnl * 100).toFixed(2)}%`
       : pnl <= sl ? `stop loss ${(pnl * 100).toFixed(2)}%`
       : heldMs > maxHold ? `time stop ${kind}` : '';
@@ -280,10 +280,17 @@ async function step(state) {
     const pos = positions.get(symbol) ?? { qty: 0 };
     if (pos.qty > 0) continue;                       // one position per symbol
     if (now - ((state.lastOrderAt ?? {})[symbol] ?? 0) < 10 * 60 * 1000) continue; // fee cooldown
-    if (!burstSignal(hist)) continue;
     let kind = null; let frac = 0;
-    if (sentimentLong) { kind = 'burst'; frac = 0.15 * (0.5 + 0.5 * Math.min(1, Math.max(0, Number(sentiment.strength ?? 0.5)))); }
-    else if (hist.length >= 241 && price / hist.at(-241) - 1 <= -0.035) { kind = 'bounce'; frac = 0.075; }
+    const strengthScale = 0.5 + 0.5 * Math.min(1, Math.max(0, Number(sentiment?.strength ?? 0.5)));
+    if (burstSignal(hist)) {
+      if (sentimentLong) { kind = 'burst'; frac = 0.15 * strengthScale; }
+      else if (hist.length >= 241 && price / hist.at(-241) - 1 <= -0.035) { kind = 'bounce'; frac = 0.075; }
+    } else if (sentimentLong && hist.length >= 61 && price / hist.at(-61) - 1 >= 0.002 && price / hist.at(-11) - 1 > 0) {
+      // Drift class: a sentiment turn expresses over hours as a grind, not a
+      // burst — measured Dec 29: 100 minutes of "long" produced zero burst
+      // triggers while 10-minute moves ran 0.02–0.10% against a 0.45% bar.
+      kind = 'drift'; frac = 0.10 * strengthScale;
+    }
     if (!kind) continue;
     const notional = equity * frac * exposureScale;
     try {
