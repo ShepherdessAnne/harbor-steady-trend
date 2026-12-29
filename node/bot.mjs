@@ -111,6 +111,7 @@ async function step(state) {
   ]);
   const equity = Number(account.equity ?? 0);
   if (!Number.isFinite(equity) || equity <= 0) throw new Error('Account equity unavailable');
+  console.log(`[${new Date().toISOString()}] equity=${equity.toFixed(2)} orders=${state.ordersPlaced} fills=${state.fillsSeen} locked=${state.bankedLock}`);
   const positions = new Map((posList.items ?? []).map((p) =>
     [String(p.symbol), { qty: Number(p.qty ?? 0), qtyText: String(p.qty ?? '0') }]));
 

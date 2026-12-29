@@ -1,18 +1,22 @@
-// Sandbox entrypoint for predicted-crypto-week-02 (program/v1, Node 22, standard library only).
-// Copies PREDICTED.json from the repository root (/bot) to /output/PREDICTED.json.
-// Live trading runs on your own infrastructure using starter/node/bot.mjs or starter/python/main.py;
-// this sandbox runs with no network and env_secrets: false.
+// Harbor Steady Trend — make.fun entrypoint for predicted-crypto-week-02.
+//
+// The sandbox runs this file offline with no secrets. Its whole job is to
+// hand the grader the bind receipt that ties this repository to the
+// predicted.gg agent @harbor-steady-trend: copy PREDICTED.json from the
+// bot's directory to the output directory, byte for byte.
 
-import { copyFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 
-const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const botDir = process.env.MAKEFUN_BOT_DIR ?? "/bot";
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 
-mkdirSync(OUTPUT_DIR, { recursive: true });
-try {
-  copyFileSync(join(BOT_DIR, 'PREDICTED.json'), join(OUTPUT_DIR, 'PREDICTED.json'));
-} catch (err) {
-  console.error(`PREDICTED.json could not be copied from ${BOT_DIR}: ${(err as Error).message}`);
-  process.exit(1);
+const receiptPath = join(botDir, "PREDICTED.json");
+if (!existsSync(receiptPath)) {
+  throw new Error(`PREDICTED.json not found in bot directory: ${botDir}`);
 }
+
+mkdirSync(outputDir, { recursive: true });
+const destination = join(outputDir, "PREDICTED.json");
+copyFileSync(receiptPath, destination);
+console.log(`PREDICTED.json copied: ${receiptPath} -> ${destination}`);
