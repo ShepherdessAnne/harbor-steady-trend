@@ -121,6 +121,66 @@ function loadSentiment(path) {
   } catch { return null; }
 }
 
+// The ORACLE (behavioral cryptonomics, measured Dec 29): seven small-holder
+// coins — DOGE, SHIB, ADA, LINK, AVAX, LTC, DOT — whose holders are
+// uncoordinated individuals. Their 4h breadth is crowd sentiment. Findings
+// the bot encodes: loud states continue (euphoria breadth and volume
+// climaxes carry no long edge); bottoms form QUIETLY — a short capitulation
+// spell (breadth <= 1) on low volume after a long bleed, followed by breadth
+// recovering to >= 5, marked the exhaustion points (in the 30d down month,
+// gating on this pattern returned +4.92% vs buy&hold -12.55%; in an up week
+// it simply never fired). So the oracle AUGMENTS arming: quiet exhaustion
+// can arm the burst/drift classes even when the sentiment file is flat.
+const FAST_PAIRS = ['DOGEUSD', 'SHIBUSD', 'ADAUSD', 'LINKUSD', 'AVAXUSD', 'LTCUSD', 'DOTUSD'];
+let oracleCache = { at: 0, quietLong: false };
+async function fetchOracle() {
+  if (Date.now() - oracleCache.at < 5 * 60 * 1000) return oracleCache;
+  const get = async (pair) => {
+    const res = await fetch(`https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=60`);
+    if (!res.ok) return null;
+    const json = await res.json();
+    const rows = Object.values(json.result ?? {})[0];
+    if (!Array.isArray(rows) || rows.length < 200) return null;
+    const m = new Map();
+    for (const r of rows.slice(0, -1)) m.set(Number(r[0]), { c: Number(r[4]), v: Number(r[6]) });
+    return m;
+  };
+  try {
+    const fast = {};
+    for (const p of FAST_PAIRS) { fast[p] = await get(p); if (!fast[p]) return oracleCache; }
+    const btc = await get('XBTUSD');
+    if (!btc) return oracleCache;
+    const times = [...btc.keys()].filter((t) => FAST_PAIRS.every((p) => fast[p].has(t))).sort((a, b) => a - b);
+    const H = times.length;
+    if (H < 200) return oracleCache;
+    const breadthAt = (i) => FAST_PAIRS.filter((p) => fast[p].get(times[i]).c / fast[p].get(times[i - 4]).c > 1).length;
+    const nowB = breadthAt(H - 1);
+    let quietLong = false;
+    if (nowB >= 5) {
+      // find the most recent capitulation bar within the last 6 hours
+      let cap = -1;
+      for (let j = H - 1; j >= H - 7; j--) if (breadthAt(j) <= 1) { cap = j; break; }
+      if (cap > 0) {
+        let start = cap;
+        while (start > 4 && breadthAt(start - 1) <= 2) start--;
+        const spellLen = cap - start + 1;
+        const btc7d = btc.get(times[cap]).c / btc.get(times[Math.max(0, cap - 168)]).c - 1;
+        const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+        const zs = FAST_PAIRS.map((p) => {
+          const vs = [];
+          for (let k = Math.max(0, cap - 168); k < cap; k++) vs.push(fast[p].get(times[k]).v);
+          const m = mean(vs); const s = Math.sqrt(mean(vs.map((x) => (x - m) ** 2))) || 1;
+          return (fast[p].get(times[cap]).v - m) / s;
+        });
+        quietLong = spellLen <= 6 && btc7d <= -0.05 && mean(zs) < 0.5;
+        if (quietLong && !oracleCache.quietLong) console.log(`[${new Date().toISOString()}] oracle: quiet exhaustion armed (breadth ${nowB}/7, spell ${spellLen}h, BTC 7d ${(btc7d * 100).toFixed(1)}%, vol z ${mean(zs).toFixed(2)})`);
+      }
+    }
+    oracleCache = { at: Date.now(), quietLong };
+  } catch { /* keep previous cache */ }
+  return oracleCache;
+}
+
 function burstSignal(closes) {
   // 10-minute return vs the recent 1-minute volatility: a genuine burst is
   // both large in absolute terms (>= 0.45%, comfortably above the ~0.1%
@@ -263,6 +323,8 @@ async function step(state) {
   //    equity, and the brakes still override it.
   const sentiment = loadSentiment(state.sentimentFile);
   const sentimentLong = !!sentiment && sentiment.bias === 'long';
+  const oracle = await fetchOracle();
+  const armed = sentimentLong || oracle.quietLong;
   for (const symbol of state.symbols) {
     const price = prices.get(symbol);
     if (!price) continue;
@@ -281,11 +343,12 @@ async function step(state) {
     if (pos.qty > 0) continue;                       // one position per symbol
     if (now - ((state.lastOrderAt ?? {})[symbol] ?? 0) < 10 * 60 * 1000) continue; // fee cooldown
     let kind = null; let frac = 0;
-    const strengthScale = 0.5 + 0.5 * Math.min(1, Math.max(0, Number(sentiment?.strength ?? 0.5)));
+    const effStrength = sentimentLong ? Number(sentiment?.strength ?? 0.5) : oracle.quietLong ? 0.5 : Number(sentiment?.strength ?? 0.5);
+    const strengthScale = 0.5 + 0.5 * Math.min(1, Math.max(0, effStrength));
     if (burstSignal(hist)) {
-      if (sentimentLong) { kind = 'burst'; frac = 0.15 * strengthScale; }
+      if (armed) { kind = 'burst'; frac = 0.15 * strengthScale; }
       else if (hist.length >= 241 && price / hist.at(-241) - 1 <= -0.035) { kind = 'bounce'; frac = 0.075; }
-    } else if (sentimentLong && hist.length >= 61 && price / hist.at(-61) - 1 >= 0.002 && price / hist.at(-11) - 1 > 0) {
+    } else if (armed && hist.length >= 61 && price / hist.at(-61) - 1 >= 0.002 && price / hist.at(-11) - 1 > 0) {
       // Drift class: a sentiment turn expresses over hours as a grind, not a
       // burst — measured Dec 29: 100 minutes of "long" produced zero burst
       // triggers while 10-minute moves ran 0.02–0.10% against a 0.45% bar.
@@ -296,7 +359,7 @@ async function step(state) {
     try {
       await placeOrder(state, { symbol, asset_class: ASSET_CLASS, side: 'buy', type: 'market', notional: notional.toFixed(2), time_in_force: TIME_IN_FORCE });
       (state.entries ??= {})[symbol] = kind;
-      console.log(`[${new Date().toISOString()}] ${symbol} ${kind} entry (sentiment ${sentimentLong ? `'long' strength ${sentiment.strength}` : 'flat, capitulation class'})`);
+      console.log(`[${new Date().toISOString()}] ${symbol} ${kind} entry (${sentimentLong ? `sentiment 'long' strength ${sentiment.strength}` : oracle.quietLong ? 'oracle quiet-exhaustion arming' : 'flat, capitulation class'})`);
     } catch (err) { console.error(`[${new Date().toISOString()}] ${symbol} entry refused: ${err.message}`); }
   }
   saveState(state.stateFile, state);
