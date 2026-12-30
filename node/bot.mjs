@@ -94,13 +94,13 @@ function loadState(path) {
   }
   return { seq: Math.floor(Date.now() / 1000), ordersPlaced: 0, fillsSeen: 0,
     raceStartEquity: null, peakEquity: null, dayKey: null, dayOpenEquity: null,
-    flatUntil: 0, bankedLock: false, probePosition: false, lastProbeAt: 0 };
+    flatUntil: 0, bankedLock: false, probePosition: false, lastProbeAt: 0, driftKeys: {} };
 }
 function saveState(path, s) {
   if (!path) return;
   // Persist only the race bookkeeping — never the API key or runtime config.
-  const { seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, entries, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt } = s;
-  writeFileSync(path, JSON.stringify({ seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, entries, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt }, null, 2));
+  const { seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, entries, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt, driftKeys } = s;
+  writeFileSync(path, JSON.stringify({ seq, ordersPlaced, fillsSeen, lastFillSeq, lastOrderAt, entries, raceStartEquity, peakEquity, dayKey, dayOpenEquity, flatUntil, bankedLock, probePosition, lastProbeAt, raceStartAt, driftKeys }, null, 2));
 }
 
 // --- sentiment + volatility layer -------------------------------------------
@@ -297,8 +297,8 @@ async function step(state) {
     const pnl = price / pos.avgCost - 1;
     // Exit parameters per entry class: bounce tightest, drift longest leash.
     const kind = ['bounce', 'drift'].includes((state.entries ?? {})[symbol]) ? state.entries[symbol] : 'burst';
-    const tp = kind === 'bounce' ? 0.005 : kind === 'drift' ? 0.006 : 0.007;
-    const sl = kind === 'bounce' ? -0.003 : kind === 'drift' ? -0.0035 : -0.004;
+    const tp = kind === 'bounce' ? 0.005 : kind === 'drift' ? 0.0035 : 0.007;
+    const sl = kind === 'bounce' ? -0.003 : kind === 'drift' ? -0.005 : -0.004;
     const maxHold = (kind === 'bounce' ? 30 : kind === 'drift' ? 60 : 45) * 60 * 1000;
     const why = pnl >= tp ? `take profit ${(pnl * 100).toFixed(2)}%`
       : pnl <= sl ? `stop loss ${(pnl * 100).toFixed(2)}%`
@@ -348,17 +348,19 @@ async function step(state) {
     if (burstSignal(hist)) {
       if (armed) { kind = 'burst'; frac = 0.15 * strengthScale; }
       else if (hist.length >= 241 && price / hist.at(-241) - 1 <= -0.035) { kind = 'bounce'; frac = 0.075; }
-    } else if (armed && hist.length >= 61 && price / hist.at(-61) - 1 >= 0.002 && price / hist.at(-11) - 1 > 0) {
+    } else if (armed && hist.length >= 61 && price / hist.at(-61) - 1 >= 0.002 && price / hist.at(-11) - 1 > 0
+               && (state.driftKeys ?? {})[symbol] !== (sentimentLong ? String(sentiment?.issued_at ?? '') : 'oracle-' + Math.floor(now / 3600000))) {
       // Drift class: a sentiment turn expresses over hours as a grind, not a
       // burst — measured Dec 29: 100 minutes of "long" produced zero burst
       // triggers while 10-minute moves ran 0.02–0.10% against a 0.45% bar.
-      kind = 'drift'; frac = 0.10 * strengthScale;
+      kind = 'drift'; frac = 0.05 * strengthScale;
     }
     if (!kind) continue;
     const notional = equity * frac * exposureScale;
     try {
       await placeOrder(state, { symbol, asset_class: ASSET_CLASS, side: 'buy', type: 'market', notional: notional.toFixed(2), time_in_force: TIME_IN_FORCE });
       (state.entries ??= {})[symbol] = kind;
+      if (kind === 'drift') { (state.driftKeys ??= {})[symbol] = sentimentLong ? String(sentiment?.issued_at ?? '') : 'oracle-' + Math.floor(now / 3600000); }
       console.log(`[${new Date().toISOString()}] ${symbol} ${kind} entry (${sentimentLong ? `sentiment 'long' strength ${sentiment.strength}` : oracle.quietLong ? 'oracle quiet-exhaustion arming' : 'flat, capitulation class'})`);
     } catch (err) { console.error(`[${new Date().toISOString()}] ${symbol} entry refused: ${err.message}`); }
   }
